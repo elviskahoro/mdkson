@@ -360,7 +360,7 @@ def query_notes(root: Path, where: dict[str, str], search: str | None,
         ):
             continue
         hits.append({
-            "path": str(path.relative_to(VAULT_ROOT)) if path.is_relative_to(VAULT_ROOT) else str(path),
+            "path": str(path.relative_to(Path.cwd())) if path.is_relative_to(Path.cwd()) else str(path),
             "meta": meta,
             "headings": [s.get("heading") for s in sections if s.get("heading")],
             "links": data.get("links") or [],
