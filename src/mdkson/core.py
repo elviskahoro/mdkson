@@ -56,8 +56,11 @@ def _find_ksonctl() -> Path:
         candidate = parent / ".agents/skills/kson/scripts/ksonctl.py"
         if candidate.is_file():
             return candidate
+    vendored = Path(__file__).with_name("_vendor") / "ksonctl.py"
+    if vendored.is_file():
+        return vendored
     found = shutil.which("ksonctl")
-    return Path(found) if found else Path.cwd() / ".agents/skills/kson/scripts/ksonctl.py"
+    return Path(found) if found else vendored
 
 
 KSONCTL = _find_ksonctl()
