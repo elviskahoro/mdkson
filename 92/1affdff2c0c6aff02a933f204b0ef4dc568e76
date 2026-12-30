@@ -1,0 +1,22 @@
+README.md
+  h_2de9cc37cded86 1-19
+pyproject.toml
+  h_2de9cc37cded86 1-23
+src/mdkson/__init__.py
+  h_2de9cc37cded86 1-27
+src/mdkson/core.py
+  h_2de9cc37cded86 1-436
+tests/test_mdkson.py
+  h_2de9cc37cded86 1-206
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "921affdff2c0c6aff02a933f204b0ef4dc568e76",
+  "prompts": {},
+  "humans": {
+    "h_2de9cc37cded86": {
+      "author": "elvis kahoro <github@elvis.ai>"
+    }
+  }
+}
