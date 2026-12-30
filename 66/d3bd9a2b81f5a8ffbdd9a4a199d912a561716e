@@ -1,0 +1,14 @@
+src/mdkson/core.py
+  h_2de9cc37cded86 363
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "66d3bd9a2b81f5a8ffbdd9a4a199d912a561716e",
+  "prompts": {},
+  "humans": {
+    "h_2de9cc37cded86": {
+      "author": "elvis kahoro <github@elvis.ai>"
+    }
+  }
+}
