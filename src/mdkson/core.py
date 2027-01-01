@@ -24,6 +24,14 @@ code keeps its language tag inside the embed. Querying parses the KSON
 to JSON (via the bundled ksonctl / kson-lang, the same API mojo-kson
 mirrors) and filters on meta fields, section headings, links, or text.
 
+Generic documents (no ``sections``) carry the markdown body verbatim
+under the single body key ``markdown``; every other top-level field is
+metadata. Rendering a generic document pulls ``markdown`` verbatim
+(frontmatter only with ``with_frontmatter=True``); ``sections`` wins
+when both shapes are present, and a document with neither is an error.
+Generic writes use plain KSON style (the corpus-canonical style);
+sections writes keep the delimited style for vault compatibility.
+
 Usage:
     python3 src/kson_notes.py convert path/to/note.md [--replace]
     python3 src/kson_notes.py render  path/to/note.kson [--write]
@@ -173,8 +181,12 @@ def _section(heading, level, lines) -> dict:
     }
 
 
-def parse_markdown(text: str) -> dict:
+def parse_markdown(text: str, generic: bool = False) -> dict:
     """Parse markdown into meta + a *tree* of sections.
+
+    With ``generic=True``: frontmatter fields spread to the top level
+    and the body is stored verbatim under ``markdown`` (no sections,
+    no derived links).
 
     Nesting is structural, not just the `level` number: a heading nests
     under the nearest preceding heading of a shallower level, so sorting
@@ -183,6 +195,8 @@ def parse_markdown(text: str) -> dict:
     and its first child heading.
     """
     meta, body = split_frontmatter(text)
+    if generic:
+        return {**meta, BODY_KEY: Embed(body.strip("\n"), "markdown")}
     roots: list[dict] = []
     stack: list[dict] = []  # open sections, shallowest first
     current: dict = {"heading": None, "level": 0, "lines": []}
@@ -222,6 +236,41 @@ def parse_markdown(text: str) -> dict:
     flush(current)
     links = [m.group(2) for m in LINK_RE.finditer(body)]
     return {"meta": meta, "links": links, "sections": roots}
+
+
+BODY_KEY = "markdown"
+
+
+def is_generic(data: dict) -> bool:
+    """True for the flat shape: body under BODY_KEY, no sections tree."""
+    return "sections" not in data and BODY_KEY in data
+
+
+def meta_of(data: dict) -> dict:
+    """Metadata fields of either shape: ``meta`` wrapper, else top-level
+    fields minus the body key (generic shape)."""
+    if isinstance(data.get("meta"), dict):
+        return data["meta"]
+    return {k: v for k, v in data.items() if k != BODY_KEY}
+
+
+def body_of(data: dict) -> str | None:
+    """Verbatim markdown body of a generic document, else None."""
+    body = data.get(BODY_KEY)
+    return body if isinstance(body, str) else None
+
+
+def _derived_headings(body: str) -> list[str]:
+    headings: list[str] = []
+    in_fence = False
+    for line in body.splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+        elif not in_fence:
+            m = re.match(r"^#{1,6}\s+(.*?)(?:\s+#+)?\s*$", line)
+            if m:
+                headings.append(m.group(1))
+    return headings
 
 
 def flatten_sections(sections: list[dict]) -> list[dict]:
@@ -282,11 +331,55 @@ def _emit_delimited(value, level: int) -> list[str]:
     return [_scalar(value)]
 
 
-def to_kson(data: dict) -> str:
-    return "\n".join(_emit_delimited(data, 0)) + "\n"
+def _format_plain(text: str) -> str:
+    """Reflow delimited KSON to plain style via the vendored ksonctl.
+
+    Style is formatting only (both parse identically); if the formatter
+    is unavailable the delimited text is returned unchanged."""
+    try:
+        proc = subprocess.run(
+            [str(KSONCTL), "format", "-", "--style", "plain"],
+            input=text, capture_output=True, text=True, timeout=120,
+        )
+    except Exception:
+        return text
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return text
+    return proc.stdout
 
 
-def to_markdown(data: dict) -> str:
+def to_kson(data: dict, style: str | None = None) -> str:
+    """Serialize data as KSON. Style defaults to plain for generic
+    documents and delimited for sections documents (vault compat)."""
+    text = "\n".join(_emit_delimited(data, 0)) + "\n"
+    if style is None:
+        style = "plain" if is_generic(data) else "delimited"
+    return _format_plain(text) if style == "plain" else text
+
+
+def _frontmatter(meta: dict) -> str:
+    dumped = yaml.safe_dump(
+        meta, allow_unicode=True, sort_keys=False,
+        width=10 ** 9, default_flow_style=False,
+    ).rstrip("\n")
+    return f"---\n{dumped}\n---"
+
+
+def to_markdown(data: dict, with_frontmatter: bool = False) -> str:
+    if "sections" not in data:
+        body = body_of(data)
+        if body is None:
+            raise ValueError(
+                f"document has neither 'sections' nor a string "
+                f"'{BODY_KEY}' key; nothing to render as markdown"
+            )
+        parts: list[str] = []
+        if with_frontmatter:
+            meta = meta_of(data)
+            if meta:
+                parts.append(_frontmatter(meta))
+        parts.append(body.rstrip("\n"))
+        return "\n\n".join(p for p in parts if p != "") + "\n"
     meta = data.get("meta") or {}
     parts: list[str] = []
     if meta:
@@ -323,15 +416,30 @@ def kson_to_data(text: str) -> dict:
     return data
 
 
-def markdown_to_kson(text: str) -> str:
-    return to_kson(parse_markdown(text))
+def markdown_to_kson(text: str, generic: bool = False) -> str:
+    return to_kson(parse_markdown(text, generic=generic))
 
 
-def check_roundtrip(text: str) -> bool:
+def check_roundtrip(text: str, generic: bool = False) -> bool:
     """md -> kson -> md -> kson -> md must be a fixed point, and the
-    rendered markdown must re-parse to the same KSON data."""
-    once = to_markdown(kson_to_data(markdown_to_kson(text)))
-    twice = to_markdown(kson_to_data(markdown_to_kson(once)))
+    rendered markdown must re-parse to the same KSON data. Generic
+    mode renders with frontmatter so metadata survives the loop."""
+    render = lambda d: to_markdown(d, with_frontmatter=generic)
+    once = render(kson_to_data(markdown_to_kson(text, generic=generic)))
+    twice = render(kson_to_data(markdown_to_kson(once, generic=generic)))
+    return once == twice
+
+
+def check_kson_roundtrip(text: str) -> bool:
+    """kson -> md -> kson -> md must reach a fixed point on the second
+    render (first render reserializes frontmatter once)."""
+    data = kson_to_data(text)
+    generic = is_generic(data)
+    once = to_markdown(data, with_frontmatter=generic)
+    twice = to_markdown(
+        kson_to_data(markdown_to_kson(once, generic=generic)),
+        with_frontmatter=generic,
+    )
     return once == twice
 
 
@@ -345,25 +453,34 @@ def query_notes(root: Path, where: dict[str, str], search: str | None,
         except Exception as exc:  # keep going; report at the end
             print(f"WARN skip {path}: {exc}", file=sys.stderr)
             continue
-        meta = data.get("meta") or {}
+        meta = meta_of(data)
         if any(str(meta.get(k)) != v for k, v in where.items()):
             continue
         if tag and tag not in (meta.get("tags") or []):
             continue
-        sections = flatten_sections(data.get("sections") or [])
+        if "sections" in data:
+            sections = flatten_sections(data.get("sections") or [])
+            headings = [s.get("heading") for s in sections if s.get("heading")]
+            haystacks = [str(s.get("content") or "") for s in sections]
+            links = data.get("links") or []
+        elif (body := body_of(data)) is not None:
+            headings = _derived_headings(body)
+            haystacks = [body]
+            links = [m.group(2) for m in LINK_RE.finditer(body)]
+        else:
+            print(f"WARN skip {path}: neither 'sections' nor '{BODY_KEY}' key", file=sys.stderr)
+            continue
         if has_heading and not any(
-            has_heading.lower() in str(s.get("heading") or "").lower() for s in sections
+            has_heading.lower() in str(h).lower() for h in headings
         ):
             continue
-        if search and not any(
-            search.lower() in str(s.get("content") or "").lower() for s in sections
-        ):
+        if search and not any(search.lower() in h.lower() for h in haystacks):
             continue
         hits.append({
             "path": str(path.relative_to(Path.cwd())) if path.is_relative_to(Path.cwd()) else str(path),
             "meta": meta,
-            "headings": [s.get("heading") for s in sections if s.get("heading")],
-            "links": data.get("links") or [],
+            "headings": headings,
+            "links": links,
         })
     return hits
 
@@ -375,13 +492,18 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("convert", help="markdown -> KSON (alongside by default)")
     p.add_argument("paths", nargs="+")
     p.add_argument("--replace", action="store_true", help="delete the .md after writing .kson")
+    p.add_argument("--generic", action="store_true",
+                   help="flat shape: frontmatter at top level, body under 'markdown' (plain style)")
 
     p = sub.add_parser("render", help="KSON -> markdown on demand")
     p.add_argument("path")
     p.add_argument("--write", action="store_true", help="write .md beside the .kson instead of stdout")
+    p.add_argument("--with-frontmatter", action="store_true",
+                   help="generic docs: prepend top-level fields as frontmatter (default: body only)")
 
-    p = sub.add_parser("check", help="round-trip check markdown files")
+    p = sub.add_parser("check", help="round-trip check .md or .kson files (--generic for .md)")
     p.add_argument("paths", nargs="+")
+    p.add_argument("--generic", action="store_true", help="treat .md inputs as generic shape")
 
     p = sub.add_parser("query", help="query KSON notes under a directory")
     p.add_argument("root")
@@ -397,7 +519,10 @@ def main(argv: list[str] | None = None) -> int:
         for raw in args.paths:
             src = Path(raw)
             kson_path = src.with_suffix(".kson")
-            kson_path.write_text(markdown_to_kson(src.read_text(encoding="utf-8")), encoding="utf-8")
+            kson_path.write_text(
+                markdown_to_kson(src.read_text(encoding="utf-8"), generic=args.generic),
+                encoding="utf-8",
+            )
             print(f"{src} -> {kson_path}")
             if args.replace:
                 src.unlink()
@@ -405,7 +530,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "render":
         src = Path(args.path)
-        rendered = to_markdown(kson_to_data(src.read_text(encoding="utf-8")))
+        data = kson_to_data(src.read_text(encoding="utf-8"))
+        rendered = to_markdown(data, with_frontmatter=args.with_frontmatter)
         if args.write:
             out = src.with_suffix(".md")
             out.write_text(rendered, encoding="utf-8")
@@ -417,7 +543,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "check":
         failed = False
         for raw in args.paths:
-            ok = check_roundtrip(Path(raw).read_text(encoding="utf-8"))
+            path = Path(raw)
+            text = path.read_text(encoding="utf-8")
+            try:
+                if path.suffix == ".kson":
+                    ok = check_kson_roundtrip(text)
+                else:
+                    ok = check_roundtrip(text, generic=args.generic)
+            except Exception as exc:
+                print(f"FAIL {raw}: {exc}", file=sys.stderr)
+                ok = False
             print(f"{'OK ' if ok else 'FAIL'} {raw}")
             failed = failed or not ok
         return 1 if failed else 0
